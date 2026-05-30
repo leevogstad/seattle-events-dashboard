@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Seattle Events Dashboard</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3.19.0/dist/tabler-icons.min.css" />
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #f9f8f6; color: #1a1a18; min-height: 100vh; }
+    a { color: inherit; }
+    input, button, select { font-family: inherit; font-size: 14px; border-radius: 8px; outline: none; }
+    input { border: 0.5px solid #ccc; padding: 6px 10px; background: #fff; width: 100%; }
+    input:focus { border-color: #7F77DD; box-shadow: 0 0 0 2px #7F77DD22; }
+    button { border: 0.5px solid #ccc; padding: 6px 14px; background: transparent; cursor: pointer; color: #444; transition: background 0.15s; }
+    button:hover { background: #f0efe8; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+    @keyframes pulse { 0%,100% { opacity: 0.4; } 50% { opacity: 0.8; } }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel">
+    const { useState, useEffect, useCallback, useRef } = React;
+
+    const SPOTIFY_CLIENT_ID = "8529373c00274f3aa20228868cd6fccb";
+    const REDIRECT_URI = "https://seattle-events-dashboard.vercel.app/callback";
+    const SPOTIFY_SCOPES = "user-top-read user-read-private";
+    const TM_KEY = "NQLqE1k6CrNd0Yvc5A3fCIjG2KWA1Vdw";
+    const TM_BASE = "https://app.ticketmaster.com/discovery/v2/events.json";
+
+    const CATEGORIES = [
+      { id: "music", label: "Music", icon: "ti-music", color: "#7F77DD", tmClass: "music" },
+      { id: "arts", label: "Arts & Culture", icon: "ti-palette", color: "#1D9E75", tmClass: "arts & theatre" },
+      { id: "food", label: "Food & Drink", icon: "ti-bowl-spoon", color: "#D85A30", tmClass: null },
+    ];
+    const DATE_FILTERS = ["This week", "This month", "Next 3 months"];
+    const INTEREST_SUGGESTIONS = ["ambient music", "jazz", "indie film", "gallery openings", "sake", "ramen festivals", "electronic", "classical", "food pop-ups", "art installations"];
+
+    // ── Spotify PKCE helpers ──────────────────────────────────────────────────
+    function generateRandomString(len) {
+      const arr = new Uint8Array(len);
+      crypto.getRandomValues(arr);
+      return Array.from(arr, b => b.toString(16).padStart(2, "0")).join("").slice(0, len);
+    }
+    async function sha256(plain) {
+      const enc = new TextEncoder().encode(plain);
+      return crypto.subtle.digest("SHA-256", enc);
+    }
+    function base64urlencode(buf) {
+      return btoa(String.fromCharCode(...new Uint8Array(buf)))
+        .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+    async function startSpotifyLogin() {
+      const verifier = generateRandomString(64);
+      const challenge = base64urlencode(await sha256(verifier));
+      localStorage.setItem("spotify_verifier", verifier);
+      const params = new URLSearchParams({
+        client_id: SPOTIFY_CLIENT_ID,
+        response_type: "code",
+        redirect_uri: REDIRECT_URI,
+        scope: SPOTIFY_SCOPES,
+        code_challenge_method: "S256",
+        code_challenge: challenge,
+      });
+      window.location.href = "https://accounts.spotify.com/authorize?" + params;
+    }
+    async function exchangeCode(code) {
+      const verifier = localStorage.getItem("spotify_verifier");
+      const res = await fetch("https://accounts.spotify.com/api/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id: SPOTIFY_CLIENT_ID,
+          grant_type: "authorization_code",
+          code,
+          redirect_uri: REDIRECT_URI,
+          code_verifier: verifier,
+        }),
+      });
+      return res.json();
+    }
+    async function refreshToken(refresh) {
+      const res = await fetch("https://accounts.spotify.com/api/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id: SPOTIFY_CLIENT_ID,
+          grant_type: "refresh_token",
+          refresh_token: refresh,
+        }),
+      });
+      return res.json();
+    }
+    async function spotifyFetch(path, token) {
+      const res = await fetch("https://api.spotify.com/v1" + path, {
+        headers: { Authorization: "Bearer " + token },
+      });
+      if (!res.ok) throw new Error("Spotify " + res.status);
+      return res.json();
+    }
+
+    // ── Event fetching ────────────────────────────────────────────────────────
+    function getDateRange(filter) {
+      const now = new Date();
+      const end = new Date(now);
+      if (filter === "This week") end.setDate(now.getDate() + 7);
+      else if (filter === "This month") end.setMonth(now.getMonth() + 1);
+      else end.setMonth(now.getMonth() + 3);
+      const fmt = d => d.toISOString().replace(".000", "");
+      return { start: fmt(now), end: fmt(end) };
+    }
+    async function fetchTicketmaster(categories, dateFilter, interests, spotifyArtists) {
+      const { start, end } = getDateRange(dateFilter);
+      const tmCats = categories.map(id => CATEGORIES.find(c => c.id === id)?.tmClass).filter(Boolean);
+      const results = [];
+      for (const cls of tmCats) {
+        const params = new URLSearchParams({
+          apikey: TM_KEY, city: "Seattle", stateCode: "WA",
+          classificationName: cls, sort: "date,asc", size: "20",
+          startDateTime: start, endDateTime: end,
+        });
+        try {
+          const res = await fetch(`${TM_BASE}?${params}`);
+          const data = await res.json();
+          for (const e of (data._embedded?.events || [])) {
+            const cat = cls === "music" ? "music" : "arts";
+            const venue = e._embedded?.venues?.[0];
+            const price = e.priceRanges?.[0]
+              ? `$${Math.round(e.priceRanges[0].min)}–$${Math.round(e.priceRanges[0].max)}`
+              : "See site";
+            const titleLower = e.name.toLowerCase();
+            const attractions = (e._embedded?.attractions || []).map(a => a.name?.toLowerCase());
+            const interestMatch =
+              interests.some(i => titleLower.includes(i.toLowerCase()) || attractions.some(a => a?.includes(i.toLowerCase()))) ||
+              spotifyArtists.some(a => titleLower.includes(a.toLowerCase()) || attractions.some(at => at?.includes(a.toLowerCase())));
+            const spotifyMatch = spotifyArtists.some(a => titleLower.includes(a.toLowerCase()) || attractions.some(at => at?.includes(a.toLowerCase())));
+            const dateStr = e.dates?.start?.localDate;
+            results.push({
+              title: e.name, category: cat,
+              date: dateStr ? new Date(dateStr + "T12:00:00").toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" }) : "TBD",
+              venue: venue ? `${venue.name} · ${venue.city?.name || "Seattle"}` : "Seattle",
+              description: e.info || e.pleaseNote || `Live ${cls} event in Seattle.`,
+              price, url: e.url || "",
+              interestMatch, spotifyMatch, source: "ticketmaster",
+            });
+          }
+        } catch {}
+      }
+      return results;
+    }
+    async function fetchAIEvents(categories, dateFilter, interests) {
+      const needFood = categories.includes("food");
+      const needArts = categories.includes("arts");
+      if (!needFood && !needArts) return [];
+      const catLabels = [];
+      if (needFood) catLabels.push("Food & Drink festivals and pop-ups");
+      if (needArts) catLabels.push("Arts & Culture (gallery openings, film screenings)");
+      const prompt = `Search the web for real upcoming events in the Seattle/Bellevue area for: ${catLabels.join(", ")}. Time range: ${dateFilter}. User interests: ${interests.join(", ")}.
+Search The Stranger, Seattle Met, Eater Seattle, Visit Seattle. Return ONLY a valid JSON array (no markdown) of up to 8 events with keys: title, category ("arts"|"food"), date, venue, description, price, url, interestMatch (boolean). JSON only.`;
+      try {
+        const res = await fetch("https://api.anthropic.com/v1/messages", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: "claude-sonnet-4-20250514", max_tokens: 1000,
+            tools: [{ type: "web_search_20250305", name: "web_search" }],
+            messages: [{ role: "user", content: prompt }],
+          }),
+        });
+        const data = await res.json();
+        const txt = data.content?.find(b => b.type === "text")?.text || "";
+        const clean = txt.replace(/```json|```/g, "").trim();
+        return JSON.parse(clean).map(e => ({ ...e, source: "ai", spotifyMatch: false }));
+      } catch { return []; }
+    }
+
+    // ── Main App ──────────────────────────────────────────────────────────────
+    function App() {
+      const [activeCategories, setActiveCategories] = useState(["music", "arts", "food"]);
+      const [dateFilter, setDateFilter] = useState("This month");
+      const [interests, setInterests] = useState(() => JSON.parse(localStorage.getItem("interests") || '["ambient music","indie film","food pop-ups"]'));
+      const [newInterest, setNewInterest] = useState("");
+      const [events, setEvents] = useState([]);
+      const [loading, setLoading] = useState(false);
+      const [lastFetched, setLastFetched] = useState(null);
+      const [error, setError] = useState(null);
+      const [showInterestPanel, setShowInterestPanel] = useState(false);
+      const [spotifyToken, setSpotifyToken] = useState(() => localStorage.getItem("spotify_access_token") || null);
+      const [spotifyRefresh, setSpotifyRefresh] = useState(() => localStorage.getItem("spotify_refresh_token") || null);
+      const [spotifyUser, setSpotifyUser] = useState(null);
+      const [spotifyArtists, setSpotifyArtists] = useState(() => JSON.parse(localStorage.getItem("spotify_artists") || "[]"));
+      const [tmCount, setTmCount] = useState(0);
+      const [aiCount, setAiCount] = useState(0);
+
+      // Handle OAuth callback
+      useEffect(() => {
+        const params = new URLSearchParams(window.location.search);
+        const code = params.get("code");
+        if (code) {
+          window.history.replaceState({}, "", "/");
+          exchangeCode(code).then(async tok => {
+            if (tok.access_token) {
+              localStorage.setItem("spotify_access_token", tok.access_token);
+              if (tok.refresh_token) localStorage.setItem("spotify_refresh_token", tok.refresh_token);
+              setSpotifyToken(tok.access_token);
+              setSpotifyRefresh(tok.refresh_token);
+            }
+          });
+        }
+      }, []);
+
+      // Load Spotify profile + top artists when token available
+      useEffect(() => {
+        if (!spotifyToken) return;
+        (async () => {
+          try {
+            const [profile, top] = await Promise.all([
+              spotifyFetch("/me", spotifyToken),
+              spotifyFetch("/me/top/artists?limit=20&time_range=medium_term", spotifyToken),
+            ]);
+            setSpotifyUser(profile);
+            const artists = top.items.map(a => a.name);
+            setSpotifyArtists(artists);
+            localStorage.setItem("spotify_artists", JSON.stringify(artists));
+          } catch (e) {
+            // Try refresh
+            if (spotifyRefresh) {
+              try {
+                const tok = await refreshToken(spotifyRefresh);
+                if (tok.access_token) {
+                  localStorage.setItem("spotify_access_token", tok.access_token);
+                  setSpotifyToken(tok.access_token);
+                }
+              } catch {}
+            }
+          }
+        })();
+      }, [spotifyToken]);
+
+      // Persist interests
+      useEffect(() => { localStorage.setItem("interests", JSON.stringify(interests)); }, [interests]);
+
+      const fetchAll = useCallback(async () => {
+        setLoading(true); setError(null);
+        try {
+          const [tmEvents, aiEvents] = await Promise.all([
+            fetchTicketmaster(activeCategories, dateFilter, interests, spotifyArtists),
+            fetchAIEvents(activeCategories, dateFilter, interests),
+          ]);
+          const seen = new Set();
+          const deduped = [...tmEvents, ...aiEvents].filter(e => {
+            const key = e.title.toLowerCase().slice(0, 30);
+            if (seen.has(key)) return false;
+            seen.add(key); return true;
+          });
+          setTmCount(tmEvents.length); setAiCount(aiEvents.length);
+          setEvents(deduped); setLastFetched(new Date());
+        } catch { setError("Couldn't load events. Try again."); }
+        setLoading(false);
+      }, [activeCategories, dateFilter, interests, spotifyArtists]);
+
+      useEffect(() => { fetchAll(); }, []);
+
+      const toggleCategory = id => setActiveCategories(prev => prev.includes(id) ? prev.filter(c => c !== id) : [...prev, id]);
+      const addInterest = val => {
+        const v = (val || newInterest).trim().toLowerCase();
+        if (v && !interests.includes(v)) setInterests(prev => [...prev, v]);
+        setNewInterest("");
+      };
+      const removeInterest = i => setInterests(prev => prev.filter((_, idx) => idx !== i));
+      const disconnectSpotify = () => {
+        localStorage.removeItem("spotify_access_token");
+        localStorage.removeItem("spotify_refresh_token");
+        localStorage.removeItem("spotify_artists");
+        setSpotifyToken(null); setSpotifyRefresh(null);
+        setSpotifyUser(null); setSpotifyArtists([]);
+      };
+
+      const catColor = id => CATEGORIES.find(c => c.id === id)?.color || "#888";
+      const catIcon = id => CATEGORIES.find(c => c.id === id)?.icon || "ti-calendar-event";
+      const filtered = events.filter(e => activeCategories.includes(e.category));
+      const spotifyHighlighted = filtered.filter(e => e.spotifyMatch);
+      const interestHighlighted = filtered.filter(e => e.interestMatch && !e.spotifyMatch);
+      const regular = filtered.filter(e => !e.interestMatch && !e.spotifyMatch);
+
+      return (
+        <div style={{ maxWidth: 760, margin: "0 auto", padding: "2rem 1.5rem" }}>
+          {/* Header */}
+          <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", marginBottom: "1.5rem", flexWrap: "wrap", gap: 12 }}>
+            <div>
+              <h1 style={{ fontSize: 22, fontWeight: 500, color: "#1a1a18", display: "flex", alignItems: "center", gap: 8 }}>
+                <i className="ti ti-map-pin" style={{ fontSize: 20, color: "#7F77DD" }} />
+                Seattle events
+              </h1>
+              {lastFetched && (
+                <p style={{ fontSize: 12, color: "#888", marginTop: 3 }}>
+                  Updated {lastFetched.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                  {tmCount > 0 && ` · ${tmCount} from Ticketmaster`}
+                  {aiCount > 0 && ` · ${aiCount} from web search`}
+                </p>
+              )}
+            </div>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              {/* Spotify button */}
+              {spotifyToken && spotifyUser ? (
+                <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "5px 12px", background: "#1DB95418", border: "0.5px solid #1DB95455", borderRadius: 8 }}>
+                  <i className="ti ti-brand-spotify" style={{ color: "#1DB954", fontSize: 16 }} />
+                  <span style={{ fontSize: 13, color: "#0F6E56" }}>{spotifyUser.display_name}</span>
+                  <button onClick={disconnectSpotify} style={{ border: "none", background: "none", color: "#888", padding: 0, fontSize: 12, cursor: "pointer" }}>disconnect</button>
+                </div>
+              ) : (
+                <button onClick={startSpotifyLogin} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13, padding: "6px 14px", background: "#1DB954", border: "none", color: "#fff", borderRadius: 8 }}>
+                  <i className="ti ti-brand-spotify" style={{ fontSize: 15 }} />
+                  Connect Spotify
+                </button>
+              )}
+              <button onClick={fetchAll} disabled={loading} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13, padding: "6px 14px" }}>
+                <i className={`ti ${loading ? "ti-loader-2" : "ti-refresh"}`} style={{ fontSize: 15, animation: loading ? "spin 1s linear infinite" : "none" }} />
+                {loading ? "Fetching…" : "Refresh"}
+              </button>
+            </div>
+          </div>
+
+          {/* Spotify artists pill list */}
+          {spotifyArtists.length > 0 && (
+            <div style={{ marginBottom: "1rem", padding: "0.75rem 1rem", background: "#1DB95408", border: "0.5px solid #1DB95430", borderRadius: 10 }}>
+              <p style={{ fontSize: 12, color: "#0F6E56", marginBottom: 6, fontWeight: 500 }}>
+                <i className="ti ti-headphones" style={{ marginRight: 4, fontSize: 13 }} />
+                Your top artists on Spotify — events featuring these are starred
+              </p>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                {spotifyArtists.slice(0, 12).map((a, i) => (
+                  <span key={i} style={{ fontSize: 12, padding: "2px 8px", background: "#1DB95415", border: "0.5px solid #1DB95440", borderRadius: 6, color: "#0F6E56" }}>{a}</span>
+                ))}
+                {spotifyArtists.length > 12 && <span style={{ fontSize: 12, color: "#888" }}>+{spotifyArtists.length - 12} more</span>}
+              </div>
+            </div>
+          )}
+
+          {/* Category + date filters */}
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: "1rem", alignItems: "center" }}>
+            {CATEGORIES.map(cat => (
+              <button key={cat.id} onClick={() => toggleCategory(cat.id)} style={{
+                display: "flex", alignItems: "center", gap: 5, fontSize: 13, padding: "5px 12px",
+                background: activeCategories.includes(cat.id) ? cat.color + "18" : "transparent",
+                borderColor: activeCategories.includes(cat.id) ? cat.color : "#ccc",
+                color: activeCategories.includes(cat.id) ? cat.color : "#666",
+                fontWeight: activeCategories.includes(cat.id) ? 500 : 400,
+              }}>
+                <i className={`ti ${cat.icon}`} style={{ fontSize: 14 }} />
+                {cat.label}
+              </button>
+            ))}
+            <div style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
+              {DATE_FILTERS.map(f => (
+                <button key={f} onClick={() => setDateFilter(f)} style={{
+                  fontSize: 12, padding: "4px 10px",
+                  background: dateFilter === f ? "#eeeee8" : "transparent",
+                  fontWeight: dateFilter === f ? 500 : 400, color: "#666",
+                }}>{f}</button>
+              ))}
+            </div>
+          </div>
+
+          {/* Interests panel */}
+          <div style={{ marginBottom: "1.25rem" }}>
+            <button onClick={() => setShowInterestPanel(p => !p)} style={{ fontSize: 13, padding: "5px 12px", display: "flex", alignItems: "center", gap: 6, color: "#666" }}>
+              <i className="ti ti-tags" style={{ fontSize: 14 }} />
+              My interests ({interests.length})
+              <i className={`ti ${showInterestPanel ? "ti-chevron-up" : "ti-chevron-down"}`} style={{ fontSize: 13 }} />
+            </button>
+            {showInterestPanel && (
+              <div style={{ marginTop: 10, padding: "1rem 1.25rem", background: "#f0efe8", borderRadius: 12, border: "0.5px solid #ddd" }}>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
+                  {interests.map((tag, i) => (
+                    <span key={i} style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 13, padding: "3px 10px", background: "#7F77DD18", border: "0.5px solid #7F77DD55", borderRadius: 8, color: "#534AB7" }}>
+                      {tag}
+                      <button onClick={() => removeInterest(i)} style={{ border: "none", background: "none", cursor: "pointer", padding: 0, color: "#534AB7" }}>
+                        <i className="ti ti-x" style={{ fontSize: 11 }} />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+                <div style={{ display: "flex", gap: 6, marginBottom: 10 }}>
+                  <input value={newInterest} onChange={e => setNewInterest(e.target.value)} onKeyDown={e => e.key === "Enter" && addInterest()} placeholder="Add an interest…" style={{ fontSize: 13 }} />
+                  <button onClick={() => addInterest()} style={{ fontSize: 13, padding: "5px 14px", whiteSpace: "nowrap" }}>Add</button>
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                  {INTEREST_SUGGESTIONS.filter(s => !interests.includes(s)).slice(0, 6).map(s => (
+                    <button key={s} onClick={() => addInterest(s)} style={{ fontSize: 12, padding: "3px 9px", color: "#666" }}>+ {s}</button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Error */}
+          {error && (
+            <div style={{ padding: "1rem", background: "#fef2f2", border: "0.5px solid #fca5a5", borderRadius: 8, color: "#b91c1c", fontSize: 13, marginBottom: "1rem" }}>
+              <i className="ti ti-alert-circle" style={{ marginRight: 6 }} />{error}
+            </div>
+          )}
+
+          {/* Skeletons */}
+          {loading && [1,2,3,4,5].map(i => (
+            <div key={i} style={{ height: 90, background: "#eee", borderRadius: 12, marginBottom: 10, animation: "pulse 1.5s ease-in-out infinite" }} />
+          ))}
+
+          {/* Events */}
+          {!loading && !error && (
+            <>
+              {spotifyHighlighted.length > 0 && (
+                <Section label="Spotify matches" icon="ti-brand-spotify" color="#1DB954">
+                  {spotifyHighlighted.map((ev, i) => <EventCard key={i} event={ev} highlight catColor={catColor} catIcon={catIcon} />)}
+                </Section>
+              )}
+              {interestHighlighted.length > 0 && (
+                <Section label="Matched to your interests" icon="ti-star-filled" color="#7F77DD">
+                  {interestHighlighted.map((ev, i) => <EventCard key={i} event={ev} highlight catColor={catColor} catIcon={catIcon} />)}
+                </Section>
+              )}
+              {regular.length > 0 && (
+                <Section label={(spotifyHighlighted.length + interestHighlighted.length) > 0 ? "Other events" : null}>
+                  {regular.map((ev, i) => <EventCard key={i} event={ev} catColor={catColor} catIcon={catIcon} />)}
+                </Section>
+              )}
+              {filtered.length === 0 && (
+                <div style={{ textAlign: "center", padding: "3rem", color: "#aaa", fontSize: 14 }}>
+                  <i className="ti ti-calendar-off" style={{ fontSize: 32, display: "block", marginBottom: 10 }} />
+                  No events found. Try refreshing or adjusting filters.
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      );
+    }
+
+    function Section({ label, icon, color, children }) {
+      return (
+        <div style={{ marginBottom: "1.5rem" }}>
+          {label && (
+            <div style={{ fontSize: 12, fontWeight: 500, color: color || "#888", marginBottom: 8, display: "flex", alignItems: "center", gap: 5 }}>
+              {icon && <i className={`ti ${icon}`} style={{ fontSize: 13 }} />}
+              {label}
+            </div>
+          )}
+          <div style={{ display: "grid", gap: 10 }}>{children}</div>
+        </div>
+      );
+    }
+
+    function EventCard({ event, highlight, catColor, catIcon }) {
+      const color = catColor(event.category);
+      return (
+        <div style={{
+          display: "flex", gap: 14, padding: "0.9rem 1.1rem",
+          background: highlight ? color + "08" : "#fff",
+          border: highlight ? `1px solid ${color}40` : "0.5px solid #ddd",
+          borderRadius: 12, alignItems: "flex-start",
+        }}>
+          <div style={{ width: 36, height: 36, borderRadius: 8, background: color + "18", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+            <i className={`ti ${catIcon(event.category)}`} style={{ fontSize: 17, color }} />
+          </div>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                {event.url ? (
+                  <a href={event.url} target="_blank" rel="noopener noreferrer" style={{ fontSize: 14, fontWeight: 500, textDecoration: "none", color: "#1a1a18" }}>
+                    {event.title} <i className="ti ti-external-link" style={{ fontSize: 11, verticalAlign: 1 }} />
+                  </a>
+                ) : (
+                  <span style={{ fontSize: 14, fontWeight: 500 }}>{event.title}</span>
+                )}
+                {event.spotifyMatch && <span style={{ fontSize: 10, padding: "1px 6px", background: "#1DB95418", border: "0.5px solid #1DB95455", borderRadius: 6, color: "#0F6E56" }}>Spotify match</span>}
+                {event.source === "ticketmaster" && !event.spotifyMatch && <span style={{ fontSize: 10, padding: "1px 6px", background: "#1D9E7518", border: "0.5px solid #1D9E7555", borderRadius: 6, color: "#0F6E56" }}>Ticketmaster</span>}
+              </div>
+              <span style={{ fontSize: 12, color: "#aaa", whiteSpace: "nowrap" }}>{event.price}</span>
+            </div>
+            <div style={{ fontSize: 12, color: "#888", margin: "3px 0 5px", display: "flex", gap: 10, flexWrap: "wrap" }}>
+              <span><i className="ti ti-calendar" style={{ fontSize: 12, marginRight: 3, verticalAlign: -1 }} />{event.date}</span>
+              <span><i className="ti ti-map-pin" style={{ fontSize: 12, marginRight: 3, verticalAlign: -1 }} />{event.venue}</span>
+            </div>
+            <p style={{ fontSize: 13, color: "#666", margin: 0, lineHeight: 1.5 }}>{event.description}</p>
+          </div>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+  </script>
+</body>
+</html>
